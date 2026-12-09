@@ -1,45 +1,95 @@
 # syntax=docker/dockerfile:1
-#
-# 运行镜像（不在镜像里编译）：只装常用工具，放入**预编译好的 Linux 单二进制**。
-# 二进制由 CI 的 binaries job 交叉编译（纯 Go、无 QEMU），按目标架构放在
-# 构建上下文的 dist/<TARGETARCH>/artex。这样多架构构建时 arm64 只需模拟 apt 层，
-# 不再模拟 Next/Go 编译，速度快得多。
-#
-# 本地手动构建镜像时，先自行准备二进制：
-#   cd web && npm run build:static && cd ..
-#   cp -r web/out server/webui/dist
-#   CGO_ENABLED=0 GOARCH=amd64 go build -tags embedui -o dist/amd64/artex ./cmd/artex
-#   docker build -t artex:local .
-FROM python:3.12-slim-bookworm
 ARG TARGETARCH
-# 常用工具：ripgrep / curl / vim，加一批 recon 常备件（按需增删）。
-# Node 从 NodeSource 装 20.x：bookworm 自带的 apt nodejs 是 18，Playwright 要求 >=20。
+
+# ==============================================================================
+# Stage 1: Download, validação SHA-256 e extração do Node.js Linux (arm64/amd64)
+# ==============================================================================
+FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS node-builder
+ARG TARGETARCH
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+WORKDIR /tmp/node-src
+
+# Instala curl, ca-certificates e xz-utils apenas neste estágio para baixar,
+# validar o SHA-256 conforme TARGETARCH e extrair o tarball sem deixar
+# esses pacotes ou arquivos temporários na imagem final.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates ripgrep curl wget vim git jq unzip \
-      dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
-    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
-    && apt-get install -y --no-install-recommends nodejs \
+    ca-certificates \
+    curl \
+    xz-utils \
+    && rm -rf /var/lib/apt/lists/* \
+    && case "${TARGETARCH}" in \
+    arm64) \
+    NODE_FILE="node-v26.14.0-linux-arm64.tar.xz" ; \
+    NODE_SHA256="99064162db575e6a4cf77a6c34ea278b41d535808078766ec6ebd833915e872b" ;; \
+    amd64) \
+    NODE_FILE="node-v26.14.0-linux-x64.tar.xz" ; \
+    NODE_SHA256="9d71dc178e15eb59247e7acfc863b1ad501d0c8feffbec81ff775d43cfb0e8f1" ;; \
+    *) \
+    echo "Arquitetura nao suportada: ${TARGETARCH}" && exit 1 ;; \
+    esac \
+    && curl -fsSL "https://nodejs.org/dist/v26.14.0/${NODE_FILE}" -o "/tmp/node-src/${NODE_FILE}" \
+    && echo "${NODE_SHA256}  /tmp/node-src/${NODE_FILE}" | sha256sum -c - \
+    && mkdir -p /usr/local/node \
+    && tar -C /usr/local/node --strip-components=1 -xJf "/tmp/node-src/${NODE_FILE}" \
+    && rm -rf /tmp/node-src
+
+# ==============================================================================
+# Stage 2: Imagem final de runtime (apenas o necessário para execução)
+# ==============================================================================
+FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS runtime
+ARG TARGETARCH
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PATH="/usr/local/node/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+# Instala todas as dependências do sistema (incluindo libatomic1 exigida pelo Node 26)
+# a partir dos repositórios oficiais do Debian, sem baixar scripts externos.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    libatomic1 \
+    ripgrep \
+    curl \
+    wget \
+    vim \
+    git \
+    jq \
+    unzip \
+    xz-utils \
+    dnsutils \
+    iputils-ping \
+    netcat-openbsd \
+    inetutils-telnet \
+    whois \
+    nmap \
     && rm -rf /var/lib/apt/lists/*
-# 预装 Playwright MCP 与 CLI（全局），运行时不再 npx 联网下载。
-# @playwright/mcp：browser MCP 直接 `npx @playwright/mcp`（已全局装好，无需 -y/@latest）。
-# @playwright/cli：提供 playwright-cli，装完顺带 --help 验证可执行。
-# 再装 playwright（提供浏览器管理），装完用 --with-deps 预置 chromium 及其系统依赖，
-# 这样容器内 MCP/CLI 首次启动即可用，不再联网下载浏览器。
+
+# Copia o Node.js / npm já extraído do estágio anterior (sem deixar o .tar.xz na imagem final)
+COPY --from=node-builder /usr/local/node /usr/local/node
+
+# Instala globalmente @playwright/mcp, @playwright/cli e playwright, valida o CLI,
+# instala o Chromium com dependências do sistema e limpa caches temporários na mesma camada.
 RUN npm install -g @playwright/mcp@latest @playwright/cli@latest playwright@latest \
-    && playwright-cli --help \
+    && playwright-cli --help >/dev/null \
     && playwright install --with-deps chromium \
-    && rm -rf /var/lib/apt/lists/*
+    && npm cache clean --force \
+    && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
+
 WORKDIR /app
-# 预编译好的对应架构二进制（dist/amd64/artex 或 dist/arm64/artex）
+
+# Copia o binário Linux pré-compilado da arquitetura alvo (dist/arm64/artex ou dist/amd64/artex),
+# o script de inicialização e as skills do projeto.
 COPY dist/${TARGETARCH}/artex /app/artex
-# 守护启动脚本：进程退出后按退出码决定是否重新拉起，页面一键更新靠它完成换装。
-# 它同时负责把 SIGTERM 转发给 artex —— docker stop 只把信号发给 PID 1，
-# 不转发的话 artex 收不到、做不了优雅关闭，10 秒后被 SIGKILL 硬杀。
 COPY start.sh /app/start.sh
-RUN chmod +x /app/artex /app/start.sh
 COPY skills/ /app/skills/
-# data/（SQLite + jwt.key）持久化点
+
+RUN chmod +x /app/artex /app/start.sh
+
+# Diretório persistente para bancos SQLite e jwt.key
 VOLUME ["/app/data"]
+
 EXPOSE 8787 8788
+
 ENTRYPOINT ["/app/start.sh"]
 CMD ["-addr", ":8787", "-proxy", ":8788"]
